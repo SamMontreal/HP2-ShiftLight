@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Diagnostics;
@@ -8,8 +8,8 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("HP2 ShiftLight")]
-[assembly: System.Reflection.AssemblyVersion("1.7.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.7.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.8.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8.8.0")]
 
 namespace HP2ShiftLight
 {
@@ -54,261 +54,295 @@ namespace HP2ShiftLight
         }
     }
 
+    internal sealed class BannerMotion
+    {
+        private PointF previous, older, display;
+        private float bannerY;
+        private int verticalDirection;
+        private long verticalSince;
+        private PointF lastLamp;
+        private Rectangle view;
+        private int car, gear;
+        private double sampleTime;
+        private long lastMove, lastGood, adviceSince;
+        private ShiftAdvice pending, shown;
+        private static float Middle(float a,float b,float c) {
+            return Math.Max(Math.Min(a,b), Math.Min(Math.Max(a,b),c));
+        }
+        public bool Update(Rectangle area,float scale,long now,ref Reading row,out PointF position)
+        {
+            position=display;
+            if (!row.Driving || (!row.LeftVisible && !(row.LampTransient && car==row.Car && now-lastGood<80))) {
+                car=0; return false;
+            }
+            bool reset=car!=row.Car || view!=area || row.RaceTime<sampleTime-.01 || now-lastGood>180;
+            if (!row.LeftVisible && reset) { car=0;return false; }
+            PointF raw=new PointF(row.LeftLamp.X*area.Width,row.LeftLamp.Y*area.Height);
+            bool changed=row.LeftVisible && (row.RaceTime!=sampleTime || row.LeftLamp!=lastLamp);
+            if (reset) {
+                car=row.Car; view=area; older=previous=display=raw;
+                bannerY=raw.Y; verticalDirection=0; verticalSince=now;
+                pending=shown=ShiftAdvice.None; gear=row.Gear; adviceSince=now;
+            } else if(row.LeftVisible) {
+                if(changed) {
+                    PointF target=new PointF(Middle(raw.X,previous.X,older.X),Middle(raw.Y,previous.Y,older.Y));
+                    older=previous;previous=raw;
+                    float dx=target.X-display.X, dy=target.Y-display.Y;
+                    double length=Math.Sqrt(dx*dx+dy*dy)/scale;
+                    if (length>1.5) {
+                        // Remove high-frequency camera/physics phase noise while following a real turn promptly.
+                        double tau=length<8?60:length<27?34:15;
+                        float step=(float)((1-Math.Exp(-Math.Min(90,now-lastMove)/tau))*(1-1.2/length));
+                        display.X+=dx*step;display.Y+=dy*step;
+                    }
+                    // Filter brief bumps before moving the label vertically.
+                    float error=target.Y-bannerY, deadband=3.5f*scale;
+                    int direction=Math.Abs(error)>deadband ? Math.Sign(error) : 0;
+                    if(direction!=verticalDirection) {verticalDirection=direction;verticalSince=now;}
+                    if(direction!=0 && now-verticalSince>=160) {
+                        double dt=Math.Min(90,now-lastMove)*.001;
+                        double step=Math.Min(30*scale*dt,(Math.Abs(error)-deadband)*(1-Math.Exp(-dt/.24)));
+                        bannerY+=(float)(direction*step);
+                    }
+                    // Bound the lag through a turn or camera change.
+                    float slack=9*scale;
+                    bannerY=Math.Max(target.Y-slack,Math.Min(target.Y+slack,bannerY));
+                    display.X=Math.Max(target.X-slack,Math.Min(target.X+slack,display.X));
+                }
+            }
+            if (row.LeftVisible) {
+                lastLamp=row.LeftLamp;
+                if(reset || changed) lastMove=now;
+                lastGood=now;sampleTime=row.RaceTime;
+            }
+            if (gear!=row.Gear) { gear=row.Gear;shown=pending=ShiftAdvice.None;adviceSince=now; }
+            if(row.Advice!=pending) { pending=row.Advice;adviceSince=now; }
+            if (now-adviceSince >= (pending==ShiftAdvice.None?85:45)) shown=pending;
+            row.Advice=shown;
+            position=new PointF(display.X/area.Width,bannerY/area.Height);
+            return true;
+        }
+    }
+
+    internal sealed class WorldMark : RaceOverlay
+    {
+        internal enum Kind { Gear, Aircraft }
+        private readonly Kind kind;
+        private readonly Font numeral=new Font("Bahnschrift",19,FontStyle.Bold|FontStyle.Italic,GraphicsUnit.Pixel);
+        private readonly LayeredSurface surface=new LayeredSurface();
+        private Rectangle presented;
+        internal static readonly Color Up=Color.FromArgb(255,75,66), Down=Color.FromArgb(62,236,132);
+        private PointF anchor;
+        private Point labelOffset;
+        private float scale=1;
+        private Reading current;
+        internal WorldMark(Kind kind) {
+            this.kind=kind;
+            Text=kind==Kind.Aircraft?"HP2 空中预警":"HP2 尾灯";
+        }
+        internal void Track(Form owner,Rectangle area,PointF uv,bool visible,float zoom,Reading row)
+        {
+            if(!visible || area.Width<2 || area.Height<2) { if(Visible) Hide(); return; }
+            bool gear=kind==Kind.Gear;
+            int w=(int)Math.Ceiling((gear?112:104)*zoom),h=(int)Math.Ceiling((gear?70:68)*zoom);
+            int x=area.Left+(int)Math.Round(uv.X*area.Width),y=area.Top+(int)Math.Round(uv.Y*area.Height);
+            int dx=(int)Math.Round((gear?107:52)*zoom),dy=(int)Math.Round((gear?64:61)*zoom);
+            int left=Math.Max(area.Left,Math.Min(area.Right-w,x-dx));
+            int top=Math.Max(area.Top,Math.Min(area.Bottom-h,y-dy));
+            Rectangle label=new Rectangle(left,top,w,h);
+            Rectangle content=label;
+            PointF next=PointF.Empty;
+            if(!gear) {
+                int pad=(int)Math.Ceiling(3*zoom);
+                content=Rectangle.Union(label,new Rectangle(x-pad,y-pad,2*pad+1,2*pad+1));
+                next=new PointF((x-left)/zoom,(y-top)/zoom);
+            }
+            Rectangle rect=Rectangle.Intersect(area,content);
+            Point offset=new Point(left-rect.Left,top-rect.Top);
+            bool repaint=!Visible || current.Gear!=row.Gear || current.Advice!=row.Advice ||
+                current.Air.Preset!=row.Air.Preset || current.Air.Status!=row.Air.Status || anchor!=next || scale!=zoom || offset!=labelOffset;
+            scale=zoom; anchor=next; current=row;labelOffset=offset;
+            if(!repaint && presented==rect) return;
+            if(repaint || presented.Size!=rect.Size) {
+                surface.Ensure(rect.Size);
+                using(Graphics g=Graphics.FromImage(surface.Pixels)) {
+                    g.Clear(Color.Transparent);
+                    g.TranslateTransform(labelOffset.X,labelOffset.Y);
+                    g.ScaleTransform(scale,scale);
+                    g.SmoothingMode=SmoothingMode.AntiAlias;
+                    g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    DrawMark(g,kind,anchor,current,numeral);
+                }
+            }
+            if(surface.Present(Handle,rect)) {
+                presented=rect;
+                if(!Visible) Show(owner);
+            } else {
+                presented=Rectangle.Empty;
+                if(Visible) Hide();
+            }
+        }
+        internal static PointF[] Triangle(float x,float y,float side,bool down)
+        {
+            float h=side*.866025404f;
+            return new[]{new PointF(x,y+(down?2:-2)*h/3),new PointF(x-side/2,y+(down?-1:1)*h/3),
+                         new PointF(x+side/2,y+(down?-1:1)*h/3)};
+        }
+        internal static void Number(Graphics g,string text,Font font,Color c,float x,float y)
+        {
+            using(var b=new SolidBrush(c))
+            using(var sf=new StringFormat(StringFormat.GenericTypographic){Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center})
+                g.DrawString(text,font,b,x,y,sf);
+        }
+        internal static void DrawMark(Graphics g,Kind kind,PointF anchor,Reading row,Font numeral)
+        {
+            if(kind==Kind.Gear) {
+                DrawGear(g,row,numeral);
+                return;
+            }
+            AirIcons.Draw(g,anchor,row.Air);
+        }
+        private static void DrawGear(Graphics g,Reading row,Font numeral)
+        {
+            const float gearX=27, cueX=55, midY=30.5f;
+            using(var shadow=new Pen(HudTheme.Base,3))
+            using(var silver=new Pen(HudTheme.Silver,1.25f))
+            using(var outline=HudTheme.Outline(3,19,75,23,5))
+            using(var fill=new LinearGradientBrush(new PointF(0,19),new PointF(0,42),
+                                                   Color.FromArgb(71,76,79),Color.FromArgb(24,28,30))) {
+                g.FillPath(fill,outline); g.DrawPath(shadow,outline); g.DrawPath(silver,outline);
+            }
+            string gear=row.Gear<0?"R":row.Gear==0?"N":row.Gear.ToString(CultureInfo.InvariantCulture);
+            Number(g,gear,numeral,HudTheme.White,gearX,midY);
+            if(row.Advice==ShiftAdvice.Up || row.Advice==ShiftAdvice.Down) {
+                bool down=row.Advice==ShiftAdvice.Down;
+                const float side=15;
+                float offset=side*.866025404f/6;
+                PointF[] cue=Triangle(cueX,midY+(down?-offset:offset),side,down);
+                using(var signal=new SolidBrush(down?Down:Up))
+                using(var edge=new Pen(HudTheme.Base,1.5f)) {
+                    g.FillPolygon(signal,cue); g.DrawPolygon(edge,cue);
+                }
+            }
+        }
+        protected override void Dispose(bool disposing){if(disposing){surface.Dispose();numeral.Dispose();}base.Dispose(disposing);}
+    }
+
     internal sealed class Gauge : RaceOverlay
     {
+        [StructLayout(LayoutKind.Sequential)] private struct Rect {public int L,T,R,B;}
+        [DllImport("user32")] private static extern bool GetClientRect(IntPtr w,out Rect r);
+        [DllImport("user32")] private static extern bool ClientToScreen(IntPtr w,ref Point p);
+        [DllImport("user32")] private static extern bool IsIconic(IntPtr w);
         [DllImport("user32")] private static extern bool SetProcessDPIAware();
-        [DllImport("user32")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-        [DllImport("user32")] private static extern IntPtr MonitorFromWindow(IntPtr window, uint fallback);
-        [DllImport("user32", CharSet=CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
-        [DllImport("user32")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
-        [DllImport("shcore")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct Rect
-        {
-            public int Left, Top, Right, Bottom;
-            public Rectangle Bounds { get { return Rectangle.FromLTRB(Left,Top,Right,Bottom); } }
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MonitorInfo
-        {
-            public int Size;
-            public Rect Screen, Work;
-            public uint Flags;
-        }
-        private static readonly Color Surface=HudTheme.Base, Muted=HudTheme.Silver,
-            Bright=HudTheme.White, Amber=HudTheme.Orange;
-        private const int PanelWidth=620, PanelHeight=108, LoadRange=3;
-        private static readonly Color Red=Color.FromArgb(255,83,67), Green=Color.FromArgb(89,226,141),
-            UpBackground=Color.FromArgb(165,35,40), DownBackground=Color.FromArgb(8,104,58),
-            Unlit=Color.FromArgb(77,76,75);
-        private readonly Stopwatch signalClock=Stopwatch.StartNew();
-        private long flashStart, gearHighlightUntil;
-        private bool brightPhase, highlightGear;
-        private readonly Font label=new Font("Microsoft YaHei UI",13,FontStyle.Bold,GraphicsUnit.Pixel);
-        private readonly Font speedDigits=new Font("Bahnschrift",44,FontStyle.Bold|FontStyle.Italic,GraphicsUnit.Pixel);
-        private readonly Font small=new Font("Microsoft YaHei UI",11,FontStyle.Regular,GraphicsUnit.Pixel);
-        private readonly Font digits=new Font("Bahnschrift",33,FontStyle.Bold,GraphicsUnit.Pixel);
-        private readonly Font gearFont=new Font("Bahnschrift",40,FontStyle.Bold,GraphicsUnit.Pixel);
-        private readonly Font suggestedFont=new Font("Bahnschrift",48,FontStyle.Bold,GraphicsUnit.Pixel);
-        private readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
+        [DllImport("user32")] private static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+        [DllImport("user32")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+        private readonly BannerMotion bannerMotion=new BannerMotion();
         private readonly Telemetry telemetry;
-        private readonly PursuitPanel pursuit=new PursuitPanel();
-        private readonly Stopwatch displayCheck=Stopwatch.StartNew();
-        private Rectangle lastAnchor, gameArea;
-        private bool reserveSide;
-        private float zoom=1f;
+        private readonly WorldMark gearMark=new WorldMark(WorldMark.Kind.Gear), air=new WorldMark(WorldMark.Kind.Aircraft);
+        private readonly Stopwatch clock=Stopwatch.StartNew();
+        private readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
+        private readonly Font label=new Font("Bahnschrift",12,FontStyle.Bold,GraphicsUnit.Pixel);
+        private readonly Font values=new Font("Bahnschrift",15,FontStyle.Bold,GraphicsUnit.Pixel);
+        private const int W=236,H=51;
+        private Rectangle area;
+        private IntPtr gameWindow;
+        private long nextCheck,nextConfig;
+        private bool wide=true;
+        private string lastConfigPath;
+        private DateTime lastConfigWrite;
+        private float zoom=1;
         private Reading current;
-
-        public Gauge(string dir)
-        {
+        internal Gauge(string dir) {
             telemetry=new Telemetry(dir);
-            Text="HP2 驾驶仪表"; BackColor=Surface; Opacity=0.88;
-            current=telemetry.Poll();
-            reserveSide=current.Air.Visible;
-            PlaceOnGameScreen(telemetry.GameWindow);
-            timer.Interval=30; timer.Tick+=UpdateGauge; timer.Start();
+            Text="HP2 驾驶仪表"; BackColor=HudTheme.Base; Opacity=0; ClientSize=new Size(W,H);
+            timer.Interval=15;timer.Tick+=UpdateGauge;timer.Start();
         }
-
-        // Win32 returns physical desktop coordinates, including negative origins on secondary monitors.
-        private static Rectangle PlayArea(Rectangle screen,Rectangle work,Rectangle game)
-        {
-            bool fullscreen=!game.IsEmpty && game.Left<=screen.Left+2 && game.Top<=screen.Top+2 &&
-                game.Right>=screen.Right-2 && game.Bottom>=screen.Bottom-2;
-            Rectangle area=fullscreen || work.IsEmpty ? screen : work;
-            if (!fullscreen && !game.IsEmpty) {
-                var viewport=Rectangle.Intersect(area,game);
-                if (viewport.Width>0 && viewport.Height>0) area=viewport;
+        internal static Rectangle Picture(Rectangle client,bool wide) {
+            if(client.Width<=0 || client.Height<=0)return Rectangle.Empty;
+            double ratio=(double)client.Width/client.Height;
+            double aspect=wide && ratio>=1.58?Math.Min(4,ratio):4.0/3;
+            int w=Math.Min(client.Width,(int)Math.Round(client.Height*aspect));
+            int h=Math.Min(client.Height,(int)Math.Round(client.Width/aspect));
+            return new Rectangle(client.Left+(client.Width-w)/2,client.Top+(client.Height-h)/2,w,h);
+        }
+        private void UpdateGameBounds() {
+            gameWindow=telemetry.GameWindow; area=Rectangle.Empty;
+            Rect r;Point origin=Point.Empty;
+            if(gameWindow==IntPtr.Zero || IsIconic(gameWindow) || !GetClientRect(gameWindow,out r) || !ClientToScreen(gameWindow,ref origin)) return;
+            if(clock.ElapsedMilliseconds>=nextConfig) {
+                nextConfig=clock.ElapsedMilliseconds+1500;
+                string cfg=telemetry.ConfigPath;
+                if(!String.IsNullOrEmpty(cfg)) try {
+                    DateTime changed=System.IO.File.GetLastWriteTimeUtc(cfg);
+                    if(cfg!=lastConfigPath || changed!=lastConfigWrite) {
+                        lastConfigPath=cfg;lastConfigWrite=changed;
+                        foreach(string l in System.IO.File.ReadLines(cfg)) {
+                            string[] kv=l.Split(';')[0].Split('=');
+                            if(kv.Length==2 && kv[0].Trim()=="aspect") {wide=kv[1].Trim()!="0";break;}
+                        }
+                    }
+                } catch(System.IO.IOException) {} catch(UnauthorizedAccessException) {}
             }
-            return area;
-        }
-
-        internal static Rectangle BottomCenter(Rectangle screen, Rectangle work, Rectangle game, uint dpi, out float scale, bool withPursuit=false)
-        {
-            Rectangle area=PlayArea(screen,work,game);
-            scale=Math.Max(dpi/96f,Math.Min(2f,Math.Max(1f,screen.Width/2400f)));
-            int requiredWidth=PanelWidth+(withPursuit?2*(PursuitPanel.DesignWidth+PursuitPanel.Gap+2):0);
-            scale=Math.Min(scale,Math.Min(area.Width/(float)requiredWidth,area.Height/(float)(PanelHeight+16)));
-            int width=(int)Math.Ceiling(PanelWidth*scale), height=(int)Math.Ceiling(PanelHeight*scale);
-            return new Rectangle(area.Left+(area.Width-width)/2,area.Bottom-height-(int)Math.Round(16*scale),width,height);
-        }
-
-        private void PlaceOnGameScreen(IntPtr game)
-        {
-            IntPtr monitor=MonitorFromWindow(game,game==IntPtr.Zero?1u:2u);
-            MonitorInfo info=new MonitorInfo { Size=Marshal.SizeOf(typeof(MonitorInfo)) };
-            if (!GetMonitorInfo(monitor,ref info)) return;
-            uint dpi=96, x, y;
-            try { if (GetDpiForMonitor(monitor,0,out x,out y)==0 && x>0) dpi=x; }
-            catch (DllNotFoundException) { }
-            catch (EntryPointNotFoundException) { }
-            Rect gameRect;
-            Rectangle gameBounds=game!=IntPtr.Zero && GetWindowRect(game,out gameRect) ? gameRect.Bounds : Rectangle.Empty;
-            float newZoom;
-            gameArea=PlayArea(info.Screen.Bounds,info.Work.Bounds,gameBounds);
-            Rectangle anchor=BottomCenter(info.Screen.Bounds,info.Work.Bounds,gameBounds,dpi,out newZoom,reserveSide);
-            if (anchor!=lastAnchor || zoom!=newZoom)
-            {
-                lastAnchor=anchor; zoom=newZoom; Bounds=anchor; Invalidate();
-            }
-            displayCheck.Restart();
-        }
-
-        private void UpdateGauge(object sender, EventArgs e)
-        {
-            Reading next=telemetry.Poll();
-            if (telemetry.GameEnded) { Close(); return; }
-            if (displayCheck.ElapsedMilliseconds>=600 || reserveSide!=next.Air.Visible) {
-                reserveSide=next.Air.Visible;
-                PlaceOnGameScreen(telemetry.GameWindow);
-            }
-            DisplayReading(next);
-            pursuit.UpdateFor(this,next.Air,zoom,gameArea);
-        }
-
-        internal void DisplayReading(Reading next)
-        {
-            long now=signalClock.ElapsedMilliseconds;
-            bool changed=next.Advice!=current.Advice || next.Car!=current.Car || next.Gear!=current.Gear;
-            if (changed) flashStart=now;
-            if (!next.Driving || next.Car!=current.Car || next.Gear<=0) gearHighlightUntil=0;
-            else if (next.Gear!=current.Gear) gearHighlightUntil=now+400;
-            bool marked=now<gearHighlightUntil;
-            bool bright=next.Advice==ShiftAdvice.Up && (now-flashStart)%360<180;
-            bool redraw=changed || marked!=highlightGear || bright!=brightPhase || next.Status!=current.Status || next.LitLamps!=current.LitLamps ||
-                next.HasG!=current.HasG || Math.Round(next.SpeedKmh)!=Math.Round(current.SpeedKmh) ||
-                Math.Round(next.LateralG,2)!=Math.Round(current.LateralG,2) || Math.Round(next.LongitudinalG,2)!=Math.Round(current.LongitudinalG,2) ||
-                Math.Round(next.Rpm)!=Math.Round(current.Rpm) || next.Top!=current.Top || next.Suggested!=current.Suggested ||
-                LandingPercent(next)!=LandingPercent(current);
-            current=next;
-            brightPhase=bright;
-            highlightGear=marked;
-            if (redraw) Invalidate();
-        }
-
-        protected override void OnSizeChanged(EventArgs e)
-        {
-            base.OnSizeChanged(e);
-            if (ClientSize.Width<8 || ClientSize.Height<8) return;
-            Region old=Region;
-            using (GraphicsPath path=HudTheme.Outline(0,0,ClientSize.Width,ClientSize.Height,8*zoom))
-                Region=new Region(path);
-            if (old!=null) old.Dispose();
-        }
-
-        private static void TextAt(Graphics g,string text,Font font,Color color,int x,int y)
-        {
-            using (Brush b=new SolidBrush(color)) g.DrawString(text,font,b,x,y,StringFormat.GenericTypographic);
-        }
-        private static void Box(Graphics g,Color color,int x,int y,int w,int h)
-        {
-            using (Brush b=new SolidBrush(color)) g.FillRectangle(b,x,y,w,h);
-        }
-        private static string GearName(int n) { return n<0?"R":n==0?"N":n.ToString(); }
-        internal static int LandingPercent(Reading row)
-        {
-            if (row.Advice==ShiftAdvice.Down && row.SuggestedRpm>0)
-                return (int)Math.Round(100*row.SuggestedPower);
-            if (row.NextGear>0 && row.NextRpm>0)
-                return (int)Math.Round(100*row.NextPower);
-            return -1;
-        }
-
-        private void DrawLoad(Graphics g, Color ink, Color secondary)
-        {
-            const int cx=471,cy=53,r=33;
-            using (Pen grid=new Pen(Color.FromArgb(153,149,144),1))
-            {
-                for (int level=1;level<=LoadRange;level++) {
-                    float radius=r*level/(float)LoadRange;
-                    g.DrawEllipse(grid,cx-radius,cy-radius,2*radius,2*radius);
-                }
-                g.DrawLine(grid,cx-r,cy,cx+r,cy);
-                g.DrawLine(grid,cx,cy-r,cx,cy+r);
-            }
-            if (current.HasG)
-            {
-                // Clip the vector at the rim while keeping both numeric readings intact.
-                double length=Math.Sqrt(current.LateralG*current.LateralG+current.LongitudinalG*current.LongitudinalG);
-                float scale=(float)(r/Math.Max(LoadRange,length));
-                float dx=(float)current.LateralG*scale, dy=(float)-current.LongitudinalG*scale;
-                using (Pen stem=new Pen(Amber,2)) g.DrawLine(stem,cx,cy,cx+dx,cy+dy);
-                using (Brush dot=new SolidBrush(Amber)) g.FillEllipse(dot,cx+dx-3.5f,cy+dy-3.5f,7,7);
-            }
-            TextAt(g,"平均 G",label,ink,518,12);
-            string x=current.HasG?SignedG(current.LateralG):"—", y=current.HasG?SignedG(current.LongitudinalG):"—";
-            TextAt(g,"横向",small,secondary,518,39); TextAt(g,x,label,ink,551,36);
-            TextAt(g,"纵向",small,secondary,518,62); TextAt(g,y,label,ink,551,59);
-            TextAt(g,LoadRange+" g",small,secondary,462,87);
-        }
-        private static string SignedG(double v)
-        {
-            return (Math.Abs(v)<.005?0:v).ToString("+0.00;-0.00;0.00",CultureInfo.InvariantCulture);
-        }
-
-        private void DrawGears(Graphics g)
-        {
-            bool up=current.Advice==ShiftAdvice.Up, down=current.Advice==ShiftAdvice.Down;
-            bool alert=up || down;
-            Color ink=alert?Color.White:Muted;
-            if (alert) {
-                Box(g,up?UpBackground:DownBackground,276,3,149,PanelHeight-6);
-                Box(g,up?Red:Green,276,3,3,PanelHeight-6);
-            }
-            TextAt(g,"当前挡",small,ink,288,7);
-            TextAt(g,"建议挡",small,ink,369,7);
-            if (highlightGear) Box(g,Bright,284,23,39,40);
-            TextAt(g,current.Driving?GearName(current.Gear):"—",gearFont,highlightGear?Surface:Bright,289,20);
-            if (alert) {
-                TextAt(g,up?"↑":"↓",digits,Color.White,328,28);
-                TextAt(g,GearName(current.Suggested),suggestedFont,Color.White,370,16);
-            } else TextAt(g,"—",digits,Muted,370,26);
-
-            string status=up?"升挡":down?"降挡":current.Status;
-            if (status==null && current.Driving && current.Gear==current.Top) status="最高挡";
-            if (status!=null) TextAt(g,status,label,ink,288,64);
-            if (current.Driving) {
-                int power=LandingPercent(current);
-                TextAt(g,"入挡功率",small,ink,288,86);
-                TextAt(g,power>=0?power+"%":"—",label,Bright,352,83);
+            area=Picture(new Rectangle(origin.X,origin.Y,r.R-r.L,r.B-r.T),wide);
+            zoom=Math.Max(.62f,Math.Min(2.8f,area.Height/900f));
+            int w=(int)Math.Ceiling(W*zoom),h=(int)Math.Ceiling(H*zoom);
+            Rectangle bounds=new Rectangle(area.Left+(area.Width-w)/2,area.Bottom-h-(int)Math.Round(14*zoom),w,h);
+            if(Bounds!=bounds) {
+                Bounds=bounds; Region old=Region;
+                using(var outline=HudTheme.Outline(0,0,w,h,9*zoom)) Region=new Region(outline);
+                if(old!=null)old.Dispose();
+                Invalidate();
             }
         }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g=e.Graphics;
-            bool up=current.Advice==ShiftAdvice.Up;
-            g.Clear(Surface); g.ScaleTransform(zoom,zoom); g.SmoothingMode=SmoothingMode.AntiAlias;
+        internal void DisplayReading(Reading row) {
+            bool redraw=row.Driving!=current.Driving || row.HasG!=current.HasG ||
+                Math.Round(row.LateralG,2)!=Math.Round(current.LateralG,2);
+            current=row; if(redraw)Invalidate();
+        }
+        private void UpdateGauge(object sender,EventArgs e) {
+            Reading row=telemetry.Poll(); if(telemetry.GameEnded){Close();return;}
+            if(clock.ElapsedMilliseconds>=nextCheck){nextCheck=clock.ElapsedMilliseconds+120;UpdateGameBounds();}
+            DisplayReading(row);
+            bool live=row.Driving && !area.IsEmpty;
+            if(live) {
+                IntPtr fg=GetForegroundWindow(); uint fp,gp;
+                if(fg!=IntPtr.Zero && GetWindowThreadProcessId(fg,out fp)!=0 && GetWindowThreadProcessId(gameWindow,out gp)!=0 && fp!=gp)live=false;
+            }
+            double opacity=live?.96:0;if(Opacity!=opacity)Opacity=opacity;
+            PointF lamp=PointF.Empty;
+            Reading banner=live?row:new Reading();
+            bool visible=bannerMotion.Update(area,zoom,clock.ElapsedMilliseconds,ref banner,out lamp);
+            gearMark.Track(this,area,lamp,visible,zoom,banner);
+            air.Track(this,area,row.Air.Screen,live && row.Air.OnScreen && row.Air.Committed,zoom,row);
+        }
+        internal static string G(double magnitude){return magnitude.ToString("0.00",CultureInfo.InvariantCulture)+"G";}
+        private static void TextAt(Graphics g,string text,Font font,Color color,float x,float y) {
+            using(var brush=new SolidBrush(color))g.DrawString(text,font,brush,x,y,StringFormat.GenericTypographic);
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            Graphics g=e.Graphics;g.ScaleTransform(zoom,zoom);g.SmoothingMode=SmoothingMode.AntiAlias;
             g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            HudTheme.Frame(g,PanelWidth,PanelHeight,Surface,Amber);
-            using (Pen line=new Pen(Color.FromArgb(106,104,100),1))
-            {
-                foreach (int x in new int[]{119,275,425}) g.DrawLine(line,x,12,x,PanelHeight-12);
+            HudTheme.Frame(g,W,H,HudTheme.Base,HudTheme.Orange);
+            TextAt(g,"L",label,HudTheme.Silver,15,7);
+            TextAt(g,"R",label,HudTheme.Silver,212,7);
+            string currentG=current.HasG?G(Math.Abs(current.LateralG)):"—";
+            WorldMark.Number(g,currentG,values,HudTheme.Orange,118,14);
+            const float cx=118,span=102,y=29;
+            const double range=2.0;
+            float fill=(float)(Math.Max(-1,Math.Min(1,current.LateralG/range))*span);
+            using(var baseBar=new SolidBrush(Color.FromArgb(74,77,77)))
+            using(var load=new SolidBrush(HudTheme.Orange))
+            using(var tick=new Pen(HudTheme.Silver,1)) {
+                g.FillRectangle(baseBar,cx-span,y,span*2,7);
+                if(current.HasG && Math.Abs(fill)>.01)g.FillRectangle(load,cx+Math.Min(0,fill),y,Math.Abs(fill),7);
+                for(int i=-4;i<=4;i++)g.DrawLine(tick,cx+i*span/4,y+8,cx+i*span/4,y+(i==0?13:10));
+                g.DrawLine(tick,cx,y-3,cx,y+8);
             }
-            bool live=current.Driving;
-            TextAt(g,"车速",label,Muted,15,11);
-            TextAt(g,live?Math.Round(current.SpeedKmh).ToString("0"):"—",speedDigits,Bright,13,24);
-            TextAt(g,"km/h",label,Muted,17,82);
-            TextAt(g,"转速",label,Muted,132,11);
-            TextAt(g,live?Math.Round(current.Rpm).ToString("0"):"—",digits,Bright,130,30);
-            TextAt(g,"RPM",small,Muted,227,50);
-            for (int i=0;i<ShiftState.LampCount;i++) {
-                Color lamp=Unlit;
-                if (up && brightPhase) lamp=Red;
-                if (!up && i<current.LitLamps) lamp=i<4?Green:i<7?Amber:Red;
-                Box(g,lamp,133+i*13,78,11,9);
-            }
-
-            DrawGears(g);
-            DrawLoad(g,Bright,Muted);
         }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing && !IsDisposed) {
-                timer.Stop(); timer.Dispose(); telemetry.Dispose(); pursuit.Dispose();
-                label.Dispose(); digits.Dispose(); gearFont.Dispose(); suggestedFont.Dispose(); speedDigits.Dispose(); small.Dispose();
-            }
+        protected override void Dispose(bool disposing) {
+            if(disposing && !IsDisposed) {timer.Stop();timer.Dispose();telemetry.Dispose();gearMark.Dispose();air.Dispose();label.Dispose();values.Dispose();}
             base.Dispose(disposing);
         }
         internal static void EnableMonitorDpi()

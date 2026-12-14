@@ -8,7 +8,9 @@ namespace HP2ShiftLight
     internal struct AirWarning
     {
         public string Status, Detail;
-        public bool Committed;
+        public bool Committed, OnScreen;
+        public int Heli, Preset;
+        public PointF Screen;
         public bool Visible { get { return Status!=null; } }
     }
 
@@ -39,7 +41,7 @@ namespace HP2ShiftLight
             if (state==4) {
                 int preset=word(heli+0x324);
                 if (preset>=0 && preset<AttackNames.Length) {
-                    cue.Committed=true;
+                    cue.Committed=true; cue.Heli=heli; cue.Preset=preset;
                     cue.Status=word(heli+0x328)==0?"即将攻击":"攻击进行中";
                     cue.Detail=AttackNames[preset];
                 }
@@ -86,55 +88,4 @@ namespace HP2ShiftLight
         }
     }
 
-    internal sealed class PursuitPanel : RaceOverlay
-    {
-        internal const int DesignWidth=248, Gap=6;
-        private const int H=72;
-        private readonly Font label=new Font("Microsoft YaHei UI",12,FontStyle.Bold,GraphicsUnit.Pixel);
-        private readonly Font detail=new Font("Microsoft YaHei UI",18,FontStyle.Bold,GraphicsUnit.Pixel);
-        private AirWarning reading;
-        private float scale=1;
-        internal PursuitPanel()
-        {
-            Text="HP2 空中预警"; BackColor=HudTheme.Base; Opacity=.90;
-        }
-        internal static Rectangle SideBounds(Rectangle main,Rectangle view,float zoom,out float scale)
-        {
-            int gap=Math.Max(1,(int)Math.Round(Gap*zoom));
-            int right=view.Right-main.Right-gap, left=main.Left-view.Left-gap;
-            bool placeRight=right>=Math.Ceiling(DesignWidth*zoom) || right>=left;
-            int space=Math.Max(1,placeRight?right:left);
-            scale=Math.Min(zoom,space/(float)DesignWidth);
-            int width=Math.Min(space,(int)Math.Ceiling(DesignWidth*scale)), height=Math.Max(1,(int)Math.Ceiling(H*scale));
-            int x=placeRight?main.Right+gap:main.Left-gap-width;
-            return new Rectangle(x,main.Top+(main.Height-height)/2,width,height);
-        }
-        internal void UpdateFor(Form main,AirWarning next,float zoom,Rectangle view)
-        {
-            if (!next.Visible) { if (Visible) Hide(); return; }
-            float newScale;
-            var bounds=SideBounds(main.Bounds,view,zoom,out newScale);
-            bool changed=reading.Status!=next.Status || reading.Detail!=next.Detail || reading.Committed!=next.Committed || scale!=newScale;
-            reading=next; scale=newScale; Bounds=bounds;
-            if (!Visible) Show(main);
-            if (changed) Invalidate();
-        }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g=e.Graphics;g.ScaleTransform(scale,scale);g.SmoothingMode=SmoothingMode.AntiAlias;
-            var accent=reading.Committed?Color.FromArgb(255,103,58):HudTheme.Orange;
-            HudTheme.Frame(g,DesignWidth,H,HudTheme.Base,accent);
-            using(var bright=new SolidBrush(HudTheme.White))
-            using(var colour=new SolidBrush(accent)) {
-                g.DrawString("HP  /  空中预警",label,colour,9,10);
-                g.DrawString(reading.Status,label,bright,152,10);
-                g.DrawString(reading.Detail,detail,bright,9,32);
-            }
-        }
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) { label.Dispose(); detail.Dispose(); }
-            base.Dispose(disposing);
-        }
-    }
 }

@@ -14,6 +14,9 @@ namespace HP2ShiftLight
     {
         public string Status;
         public int Car, Gear, Top, Suggested, NextGear;
+        public System.Drawing.PointF LeftLamp, RightLamp;
+        public bool LeftVisible, RightVisible, LampTransient;
+        public double RaceTime;
         public float Rpm;
         public double SpeedKmh, LateralG, LongitudinalG;
         public bool HasG;
@@ -409,12 +412,15 @@ namespace HP2ShiftLight
         private readonly byte[] word = new byte[4], motion = new byte[20], gearRatios = new byte[8*4], info = new byte[52];
         private string waiting = "等待 HP2 启动";
         private readonly Func<int,int> readWord;
+        private readonly Tracking tracking;
+        public string ConfigPath {get;private set;}
         private const int MaxRam = 0x10000000;
 
-        public Telemetry(string dir) { gameDir = Path.GetFullPath(dir); readWord=Int; }
+        public Telemetry(string dir) { gameDir = Path.GetFullPath(dir); readWord=Int; tracking=new Tracking(Read,Int); }
 
         private Reading Idle(string why)
         {
+            if(lastCar!=0) tracking.Reset();
             shift.Reset();
             landing.Reset();
             load.Reset();
@@ -496,7 +502,11 @@ namespace HP2ShiftLight
                     load.Reset();
                     return new Reading { Status = "等待比赛继续" };
                 }
-                if (!fresh) return lastReading;
+                if (!fresh) {
+                    // The camera may finish a new display transform between drivetrain ticks.
+                    if(lastReading.Driving) tracking.Apply(ref lastReading,clock.ElapsedMilliseconds);
+                    return lastReading;
+                }
                 // Retail GetDesiredGear, GetCurrentGear and IsClutchEngaged read +44, +48 and +56.
                 // Engine RPM is only a valid gear-ratio reference with the clutch locked.
                 bool changingGear = false;
@@ -525,7 +535,9 @@ namespace HP2ShiftLight
                 if (Int(p+4)!=car || Int(0x330728)!=p) return Idle("等待玩家车辆");
                 float seconds=BitConverter.ToSingle(BitConverter.GetBytes(tick),0);
                 load.Apply(ref row,car,seconds,heading,BitConverter.ToSingle(acceleration,0),BitConverter.ToSingle(acceleration,4));
+                row.RaceTime=seconds;
                 row.Air=Pursuit.Read(readWord,car);
+                tracking.Apply(ref row,now);
                 lastReading = row;
                 return row;
             }
@@ -539,18 +551,23 @@ namespace HP2ShiftLight
 
         // Only consider the original and cloud runtimes of this HP2 installation.
         // Derive the guest RAM base from the PE layout, then verify two retail code locations.
-        public IntPtr GameWindow
-        {
-            get
-            {
-                if (session == null) return IntPtr.Zero;
-                try
-                {
-                    session.Refresh();
-                    return session.MainWindowHandle;
-                }
-                catch (InvalidOperationException) { return IntPtr.Zero; }
-                catch (Win32Exception) { return IntPtr.Zero; }
+        [DllImport("user32",CharSet=CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+        [DllImport("user32")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+        private IntPtr renderWindow;
+        public IntPtr GameWindow {
+            get {
+                if(session==null) return IntPtr.Zero;
+                uint wanted=(uint)session.Id, pid;
+                if(renderWindow!=IntPtr.Zero && GetWindowThreadProcessId(renderWindow,out pid)!=0 && pid==wanted)
+                    return renderWindow;
+                // Drivers can create visible helper windows in the game's process.
+                // Anchor only to the window class registered by the HP2 renderer.
+                IntPtr candidate=IntPtr.Zero;
+                while((candidate=FindWindowEx(IntPtr.Zero,candidate,"hp2recomp",null))!=IntPtr.Zero)
+                    if(GetWindowThreadProcessId(candidate,out pid)!=0 && pid==wanted) break;
+                return renderWindow=candidate;
             }
         }
 
@@ -558,7 +575,7 @@ namespace HP2ShiftLight
         {
             retry = clock.ElapsedMilliseconds+900;
             waiting = "等待 HP2 启动";
-            foreach (string rel in new string[] { @"Timelapse-Clouds\speed-clouds.exe", "speed.exe" })
+            foreach (string rel in new string[] { @"Timelapse-Clouds\speed-clouds.exe", "speed.exe", "speed-mw.exe" })
             {
                 string file = Path.GetFullPath(Path.Combine(gameDir,rel));
                 Process[] candidates = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(file));
@@ -584,6 +601,7 @@ namespace HP2ShiftLight
                             if (!Match(read,location+0x18ab70,0x27bdffd0,0xffb00000) ||
                                 !Match(read,location+0x18f838,0xc4810008,0x46016034))
                             { waiting = "等待 HP2 0.14 游戏数据"; continue; }
+                            ConfigPath=Environment.GetEnvironmentVariable("HP2_INI") ?? Path.Combine(Path.GetDirectoryName(file),"hp2.ini");
                             process = candidate; handle = read; read = null; ram = location;
                             return;
                         }
@@ -637,6 +655,7 @@ namespace HP2ShiftLight
         private int Int(int a) { Read(a,word); return BitConverter.ToInt32(word,0); }
         private void ReleaseReader()
         {
+            tracking.Reset();
             if (handle!=null) { handle.Dispose(); handle=null; }
             if (process!=null) { process.Dispose(); process=null; }
             ram=0; lastCar=0;

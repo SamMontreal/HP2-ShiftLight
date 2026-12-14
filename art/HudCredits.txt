@@ -1,0 +1,7 @@
+Helicopter by Delapouite — https://game-icons.net/1x1/delapouite/helicopter.html
+Oil drum by Skoll — https://game-icons.net/1x1/skoll/oil-drum.html
+Flame by Carl Olsen — https://game-icons.net/1x1/carl-olsen/flame.html
+These Game-icons.net graphics use CC BY 3.0 — https://creativecommons.org/licenses/by/3.0/
+The HUD removes the backgrounds, combines the drum and flame, and colors the icons using HP2's helicopter, pursuit star, barrel, rocket and spike-belt graphics as references.
+
+The missile and the striped road hazard are original stylized HUD pictograms.
